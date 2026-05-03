@@ -125,7 +125,9 @@ class MainWindow(FluentWindow):
 
     def _init_navigation(self):
         self.home_widget = QWidget()
+        self.home_widget.setObjectName("homePage")
         self.logs_widget = QWidget()
+        self.logs_widget.setObjectName("logsPage")
         
         self.addSubInterface(self.home_widget, FIF.HOME, "任务管理")
         self.addSubInterface(self.logs_widget, FIF.DOCUMENT, "日志查看")
