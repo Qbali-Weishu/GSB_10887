@@ -1,20 +1,18 @@
 import sys
 from typing import List, Optional
 from PyQt5.QtWidgets import (
-    QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, QWidget,
-    QTableWidget, QTableWidgetItem, QPushButton, QLabel, QComboBox,
-    QHeaderView, QDialog, QFormLayout, QLineEdit, QTextEdit, QMessageBox,
-    QSplitter, QGroupBox, QMenuBar, QMenu, QStatusBar, QToolBar,
-    QTabWidget, QDialogButtonBox
+    QApplication, QVBoxLayout, QHBoxLayout, QWidget,
+    QTableWidget, QTableWidgetItem, QLabel, QComboBox,
+    QHeaderView, QDialog, QFormLayout, QDialogButtonBox
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 from qfluentwidgets import (
-    FluentWindow, NavigationItemPosition, FluentIcon as FIF,
+    FluentWindow, FluentIcon as FIF,
     TableWidget, PushButton, ComboBox, LineEdit, TextEdit,
     InfoBar, InfoBarPosition, MessageBox as FluentMessageBox,
-    CardWidget, StrongBodyLabel, CaptionLabel, SubtitleLabel, TitleLabel,
-    ToolButton, StateToolTip, isDarkTheme, setTheme, Theme
+    CardWidget, StrongBodyLabel, CaptionLabel, TitleLabel,
+    isDarkTheme, setTheme, Theme
 )
 
 from .ssh_client import SSHClient
@@ -117,9 +115,6 @@ class MainWindow(FluentWindow):
         self._init_navigation()
         self._init_home_page()
         self._init_logs_page()
-        
-        self.status_bar = self.statusBar()
-        self.status_bar.showMessage(f"已连接到: {self.ssh_client.host}")
         
         self._load_tasks()
 
@@ -252,7 +247,16 @@ class MainWindow(FluentWindow):
 
     def _load_tasks(self):
         self.refresh_btn.setEnabled(False)
-        self.status_bar.showMessage("正在加载任务...")
+        
+        InfoBar.info(
+            title="加载中",
+            content="正在加载定时任务...",
+            orient=Qt.Horizontal,
+            isClosable=False,
+            position=InfoBarPosition.TOP,
+            duration=3000,
+            parent=self
+        )
         
         self.load_thread = LoadTasksThread(self.ssh_client)
         self.load_thread.tasks_loaded.connect(self._on_tasks_loaded)
@@ -264,7 +268,6 @@ class MainWindow(FluentWindow):
         self._update_user_filter()
         self._apply_filters()
         self.refresh_btn.setEnabled(True)
-        self.status_bar.showMessage(f"已加载 {len(tasks)} 个任务")
         
         InfoBar.success(
             title="加载成功",
@@ -278,7 +281,6 @@ class MainWindow(FluentWindow):
 
     def _on_load_error(self, error: str):
         self.refresh_btn.setEnabled(True)
-        self.status_bar.showMessage("加载失败")
         
         InfoBar.error(
             title="加载失败",

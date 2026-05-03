@@ -1,5 +1,5 @@
 import re
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional
 from datetime import datetime
 from dateutil.parser import parse as parse_datetime
 from .ssh_client import SSHClient
@@ -37,30 +37,65 @@ class LogAnalyzer:
         
         return None
 
-    def _command_matches(self, task_command: str, log_command: str) -> bool:
-        if not task_command or not log_command:
+    def _normalize_command(self, cmd: str) -> str:
+        if not cmd:
+            return ""
+        
+        cmd = cmd.strip()
+        cmd = re.sub(r'\s+', ' ', cmd)
+        
+        octal_pattern = r'\\([0-7]{3})'
+        def octal_to_char(match):
+            try:
+                return chr(int(match.group(1), 8))
+            except:
+                return match.group(0)
+        
+        cmd = re.sub(octal_pattern, octal_to_char, cmd)
+        
+        cmd = cmd.replace("'", "").replace('"', '')
+        
+        cmd = cmd.lower()
+        
+        return cmd
+
+    def _commands_match(self, task_cmd: str, log_cmd: str) -> bool:
+        if not task_cmd or not log_cmd:
             return False
         
-        task_clean = task_command.strip().lower()
-        log_clean = log_command.strip().lower()
+        task_norm = self._normalize_command(task_cmd)
+        log_norm = self._normalize_command(log_cmd)
         
-        if task_clean == log_clean:
+        if task_norm == log_norm:
             return True
         
-        if log_clean in task_clean:
+        if task_norm in log_norm:
             return True
         
-        if task_clean in log_clean:
+        if log_norm in task_norm:
             return True
         
-        task_parts = set(re.findall(r'\w+', task_clean))
-        log_parts = set(re.findall(r'\w+', log_clean))
+        task_keywords = set(re.findall(r'\w+', task_norm))
+        log_keywords = set(re.findall(r'\w+', log_norm))
         
-        common = task_parts & log_parts
-        if len(common) >= 3 and len(common) / len(task_parts) >= 0.5:
+        if not task_keywords or not log_keywords:
+            return False
+        
+        common_keywords = task_keywords & log_keywords
+        keyword_match_ratio = len(common_keywords) / len(task_keywords)
+        
+        if keyword_match_ratio >= 0.85 and len(common_keywords) >= 3:
             return True
         
         return False
+
+    def _find_matching_events(self, task: CrontabTask, events: List[Dict]) -> List[Dict]:
+        matching = []
+        for event in events:
+            if event['type'] == 'cmd' and 'command' in event:
+                if self._commands_match(task.command, event['command']):
+                    matching.append(event)
+        return matching
 
     def analyze_cron_logs(self, tasks: List[CrontabTask]) -> List[CrontabTask]:
         log_sources = [
@@ -70,132 +105,116 @@ class LogAnalyzer:
         ]
         
         cmd_pattern = re.compile(
-            r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d+[.,]?\d*[+-]?\d*:?\d*)\s+\S+\s+CRON\[\d+\]:\s+\((\w+)\)\s+CMD\s*\((.*?)\)\s*$',
+            r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d+[.,]?\d*[+-]?\d*:?\d*)\s+\S+\s+CRON\[(\d+)\]:\s+\((\w+)\)\s+CMD\s*\((.*?)\)\s*$',
             re.IGNORECASE
         )
         
-        cmd_pattern_old = re.compile(
-            r'^(\w+\s+\d+\s+\d+:\d+:\d+)\s+\S+\s+CRON\[\d+\]:\s+\((\w+)\)\s+CMD\s*\((.*?)\)\s*$',
+        timestamp_pattern = re.compile(
+            r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d+[.,]?\d*[+-]?\d*:?\d*)',
             re.IGNORECASE
         )
         
-        generic_cron_pattern = re.compile(
-            r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d+[.,]?\d*[+-]?\d*:?\d*)\s+\S+\s+CRON\[\d+\]:\s+\((\w+)\)',
+        error_search_pattern = re.compile(
+            r'\((\w+)\)\s+(ERROR|FAILED|exit\s+status\s+\d+)',
             re.IGNORECASE
         )
         
-        generic_cron_pattern_old = re.compile(
-            r'^(\w+\s+\d+\s+\d+:\d+:\d+)\s+\S+\s+CRON\[\d+\]:\s+\((\w+)\)',
-            re.IGNORECASE
-        )
+        user_events: Dict[str, List[Dict]] = {}
         
-        task_events: Dict[Tuple[str, str], List[Dict]] = {}
+        for task in tasks:
+            if task.user not in user_events:
+                user_events[task.user] = []
         
+        all_log_lines = []
         for log_file in log_sources:
             exit_code, content, _ = self.ssh_client.execute_command(
-                f"tail -n 2000 {log_file} 2>/dev/null || echo ''"
+                f"tail -n 3000 {log_file} 2>/dev/null || echo ''"
             )
-            if exit_code != 0 or not content:
+            if exit_code == 0 and content:
+                all_log_lines.extend(content.strip().split('\n'))
+        
+        for line in all_log_lines:
+            line = line.strip()
+            if not line:
                 continue
             
-            for line in content.split('\n'):
-                line = line.strip()
-                if not line:
-                    continue
+            cmd_match = cmd_pattern.match(line)
+            if cmd_match:
+                timestamp_str = cmd_match.group(1)
+                pid = cmd_match.group(2)
+                user = cmd_match.group(3)
+                log_cmd = cmd_match.group(4)
                 
-                is_error = False
-                if any(x in line.upper() for x in ['ERROR', 'FAILED', 'EXIT STATUS', 'EXITCODE']):
-                    is_error = True
-                
-                timestamp = None
-                user = None
-                log_command = None
-                matched = False
-                
-                match = cmd_pattern.match(line)
-                if match:
-                    timestamp_str = match.group(1)
-                    user = match.group(2)
-                    log_command = match.group(3)
-                    timestamp = self._parse_timestamp(timestamp_str)
-                    matched = True
-                else:
-                    match = cmd_pattern_old.match(line)
-                    if match:
-                        timestamp_str = match.group(1)
-                        user = match.group(2)
-                        log_command = match.group(3)
-                        timestamp = self._parse_timestamp(timestamp_str)
-                        matched = True
-                
-                if not matched:
-                    match = generic_cron_pattern.match(line)
-                    if match:
-                        timestamp_str = match.group(1)
-                        user = match.group(2)
-                        timestamp = self._parse_timestamp(timestamp_str)
-                        matched = True
-                    else:
-                        match = generic_cron_pattern_old.match(line)
-                        if match:
-                            timestamp_str = match.group(1)
-                            user = match.group(2)
-                            timestamp = self._parse_timestamp(timestamp_str)
-                            matched = True
-                
-                if matched and user and timestamp:
-                    for task in tasks:
-                        if task.user != user:
-                            continue
-                        
-                        event_key = (task.user, task.command.strip())
-                        
-                        if log_command and self._command_matches(task.command, log_command):
-                            if event_key not in task_events:
-                                task_events[event_key] = []
+                timestamp = self._parse_timestamp(timestamp_str)
+                if timestamp and user in user_events:
+                    user_events[user].append({
+                        'timestamp': timestamp,
+                        'pid': pid,
+                        'type': 'cmd',
+                        'command': log_cmd,
+                        'is_error': False,
+                        'raw_line': line
+                    })
+                continue
+            
+            if 'CRON' in line.upper():
+                error_match = error_search_pattern.search(line)
+                if error_match:
+                    user = error_match.group(1)
+                    error_type = error_match.group(2)
+                    
+                    ts_match = timestamp_pattern.match(line)
+                    if ts_match and user in user_events:
+                        timestamp = self._parse_timestamp(ts_match.group(1))
+                        if timestamp:
+                            pid_match = re.search(r'CRON\[(\d+)\]', line)
+                            pid = pid_match.group(1) if pid_match else ""
                             
-                            task_events[event_key].append({
+                            user_events[user].append({
                                 'timestamp': timestamp,
-                                'is_error': is_error,
-                                'line': line
-                            })
-                        elif not log_command:
-                            if event_key not in task_events:
-                                task_events[event_key] = []
-                            
-                            task_events[event_key].append({
-                                'timestamp': timestamp,
-                                'is_error': is_error,
-                                'line': line
+                                'pid': pid,
+                                'type': 'error',
+                                'error_type': error_type,
+                                'is_error': True,
+                                'raw_line': line
                             })
         
         for task in tasks:
-            event_key = (task.user, task.command.strip())
-            
-            if event_key not in task_events:
+            user = task.user
+            if user not in user_events:
                 continue
             
-            events = task_events[event_key]
+            events = user_events[user]
             if not events:
                 continue
             
             events.sort(key=lambda x: x['timestamp'])
             
-            last_event = events[-1]
+            matching_events = self._find_matching_events(task, events)
+            
+            if not matching_events:
+                continue
+            
+            last_event = matching_events[-1]
             task.last_run = last_event['timestamp']
             
-            if last_event['is_error']:
-                task.last_status = "failed"
-            else:
-                error_events = [e for e in events if e['is_error']]
-                if error_events:
-                    last_error = error_events[-1]
-                    if last_error['timestamp'] >= last_event['timestamp']:
-                        task.last_status = "failed"
-                    else:
-                        task.last_status = "success"
-                else:
-                    task.last_status = "success"
+            user_errors = [e for e in events if e['is_error']]
+            
+            task_failed = False
+            
+            if user_errors:
+                for error in user_errors:
+                    if error['pid'] and last_event['pid'] and error['pid'] == last_event['pid']:
+                        task_failed = True
+                        break
+                    
+                    time_diff = (error['timestamp'] - last_event['timestamp']).total_seconds()
+                    if time_diff >= -5 and time_diff <= 30:
+                        if self._commands_match(task.command, last_event.get('command', '')):
+                            task_failed = True
+                            break
+            
+            task.last_status = "failed" if task_failed else "success"
         
         return tasks
 
@@ -205,7 +224,7 @@ class LogAnalyzer:
         
         for log_file in log_sources:
             exit_code, content, _ = self.ssh_client.execute_command(
-                f"grep -E '({user}|{re.escape(command)})' {log_file} 2>/dev/null | tail -n {lines} || echo ''"
+                f"grep -iE '({user}|CRON.*{re.escape(user)})' {log_file} 2>/dev/null | tail -n {lines} || echo ''"
             )
             if exit_code != 0 or not content:
                 continue
